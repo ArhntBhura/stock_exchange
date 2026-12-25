@@ -216,17 +216,22 @@ public:
     }
   }
 
+  // Sends buffered bytes in order and saves progress when the socket blocks.
   [[nodiscard]] SendFlushResult flush_send_buffer() noexcept {
     while (inline_send_offset_ < inline_send_size_) {
       const auto *write_ptr = inline_send_buffer_.data() + inline_send_offset_;
       const std::size_t pending_bytes = inline_send_size_ - inline_send_offset_;
-      const ssize_t written = ::send(socket_fd_, write_ptr, pending_bytes, 0);
+      const ssize_t written =
+          ::send(socket_fd_, write_ptr, pending_bytes, MSG_NOSIGNAL);
 
       if (written > 0) {
         inline_send_offset_ += static_cast<std::size_t>(written);
         continue;
       }
 
+      if (written == -1 && errno == EINTR) {
+        continue;
+      }
       if (written == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
         return SendFlushResult::WOULD_BLOCK;
       }
@@ -246,7 +251,8 @@ public:
       while (block.offset < block.size) {
         const auto *write_ptr = block.bytes.data() + block.offset;
         const std::size_t pending_bytes = block.size - block.offset;
-        const ssize_t written = ::send(socket_fd_, write_ptr, pending_bytes, 0);
+        const ssize_t written =
+            ::send(socket_fd_, write_ptr, pending_bytes, MSG_NOSIGNAL);
 
         if (written > 0) {
           block.offset = static_cast<std::uint16_t>(
@@ -254,6 +260,9 @@ public:
           continue;
         }
 
+        if (written == -1 && errno == EINTR) {
+          continue;
+        }
         if (written == -1 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
           return SendFlushResult::WOULD_BLOCK;
         }

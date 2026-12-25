@@ -11,12 +11,14 @@
 #include <memory_resource>
 #include <optional>
 #include <span>
+#include <type_traits>
 #include <unordered_map>
 
 #include "core/memory_pool.h"
 #include "core/types.h"
 #include "matching/events.h"
 #include "matching/level.h"
+#include "matching/order.h"
 
 namespace exchange::matching {
 
@@ -69,8 +71,12 @@ class OrderBook {
   static constexpr std::size_t STOP_INDEX_BYTES = StopCapacity * 128U;
 
 public:
-  explicit OrderBook(core::Symbol symbol)
-      : symbol_(symbol), order_index_buffer_(ORDER_INDEX_BYTES),
+  // Uses the engine's event counter or a private counter for a standalone book.
+  explicit OrderBook(core::Symbol symbol,
+                     core::SequenceNumber *event_sequence = nullptr)
+      : symbol_(symbol),
+        event_sequence_(event_sequence ? *event_sequence : local_sequence_),
+        order_index_buffer_(ORDER_INDEX_BYTES),
         bid_index_buffer_(LEVEL_INDEX_BYTES),
         ask_index_buffer_(LEVEL_INDEX_BYTES),
         stop_buy_index_buffer_(STOP_INDEX_BYTES),
@@ -230,6 +236,9 @@ public:
   }
 
 private:
+  // Numbers events in emission order across all books sharing this counter.
+  core::SequenceNumber next_sequence() noexcept { return ++event_sequence_; }
+
   void reset_events() noexcept { event_count_ = 0; }
 
   [[nodiscard]] std::span<const Event> events() const {
@@ -371,6 +380,7 @@ private:
     emit_rested(event_timestamp, order);
   }
 
+  // Matches in FIFO order until the aggressor fills or the level is recycled.
   void match_fifo_at_level(Order &aggressor, Level &level,
                            core::Timestamp event_timestamp,
                            core::Price &last_fill_price) {
@@ -390,8 +400,13 @@ private:
 
       const core::Quantity trade_qty =
           std::min(aggressor.qty, passive->display_qty);
+      const bool removes_level =
+          level.order_count == 1 && trade_qty == passive->qty;
       execute_trade_slice(aggressor, *passive, trade_qty, event_timestamp,
                           last_fill_price);
+      if (removes_level) {
+        return;
+      }
     }
   }
 
@@ -477,6 +492,7 @@ private:
                                     });
   }
 
+  // Removes a terminal order and refreshes the best price before recycling it.
   void retire_order(Order &order, core::OrderStatus terminal_status,
                     bool refresh_best = true) {
     bool removed_best_level = false;
@@ -496,10 +512,10 @@ private:
     orders_[order.id] =
         OrderRecord{.order = nullptr, .last_status = terminal_status};
 
-    order_pool_.deallocate(&order);
     if (refresh_best && removed_best_level) {
       refresh_best_level(order.side);
     }
+    order_pool_.deallocate(&order);
   }
 
   void deactivate_level(core::Side side, core::Price price,
@@ -600,6 +616,7 @@ private:
     execute_inbound_order(order, event_timestamp, false);
   }
 
+  // Visits each marketable price level once in price priority order.
   template <typename LevelMap>
   void match_against_levels(Order &aggressor, LevelMap &levels,
                             core::Side resting_side,
@@ -616,10 +633,7 @@ private:
         break;
       }
 
-      while (aggressor.qty > 0 && !level->is_empty()) {
-        match_fifo_at_level(aggressor, *level, event_timestamp,
-                            last_fill_price);
-      }
+      match_fifo_at_level(aggressor, *level, event_timestamp, last_fill_price);
     }
 
     refresh_best_level(resting_side);
@@ -885,6 +899,8 @@ private:
   }
 
   core::Symbol symbol_{};
+  core::SequenceNumber local_sequence_{0};
+  core::SequenceNumber &event_sequence_;
 
   OwnedMonotonicBuffer order_index_buffer_;
   OwnedMonotonicBuffer bid_index_buffer_;

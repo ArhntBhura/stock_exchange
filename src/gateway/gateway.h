@@ -1,9 +1,8 @@
 #pragma once
 
 #include <arpa/inet.h>
-#include <fcntl.h>
 #include <netinet/in.h>
-#include <sys/event.h>
+#include <sys/epoll.h>
 #include <sys/socket.h>
 #include <unistd.h>
 
@@ -16,8 +15,8 @@
 #include <cstring>
 #include <memory>
 #include <new>
-#include <span>
 #include <string_view>
+#include <utility>
 #include <vector>
 
 #include "core/clock.h"
@@ -44,7 +43,7 @@ inline constexpr std::size_t DEFAULT_SESSION_FD_CAPACITY = 65'536;
 
 inline constexpr int DEFAULT_LISTEN_BACKLOG = 256;
 
-inline constexpr std::size_t KQUEUE_EVENT_BATCH = 512;
+inline constexpr std::size_t EPOLL_EVENT_BATCH = 512;
 
 inline constexpr std::size_t SOCKET_READ_CHUNK_BYTES = 8'192;
 
@@ -64,20 +63,17 @@ public:
 
   ~Gateway() { shutdown(); }
 
+  // Opens a nonblocking listener and registers it with epoll.
   [[nodiscard]] bool
   start(std::uint16_t port,
         std::string_view bind_address = "127.0.0.1") noexcept {
-    if (listen_fd_ != -1 || kqueue_fd_ != -1) {
+    if (listen_fd_ != -1 || epoll_fd_ != -1) {
       return false;
     }
 
-    listen_fd_ = ::socket(AF_INET, SOCK_STREAM, 0);
+    listen_fd_ =
+        ::socket(AF_INET, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
     if (listen_fd_ == -1) {
-      return false;
-    }
-
-    if (!set_no_sigpipe(listen_fd_) || !set_non_blocking(listen_fd_)) {
-      shutdown();
       return false;
     }
 
@@ -89,12 +85,15 @@ public:
     }
 
     sockaddr_in address{};
-#if defined(__APPLE__)
-    address.sin_len = sizeof(sockaddr_in);
-#endif
     address.sin_family = AF_INET;
     address.sin_port = htons(port);
-    if (::inet_pton(AF_INET, bind_address.data(), &address.sin_addr) != 1) {
+    char host[INET_ADDRSTRLEN]{};
+    if (bind_address.empty() || bind_address.size() >= sizeof(host)) {
+      shutdown();
+      return false;
+    }
+    bind_address.copy(host, bind_address.size());
+    if (::inet_pton(AF_INET, host, &address.sin_addr) != 1) {
       shutdown();
       return false;
     }
@@ -110,16 +109,16 @@ public:
       return false;
     }
 
-    kqueue_fd_ = ::kqueue();
-    if (kqueue_fd_ == -1) {
+    epoll_fd_ = ::epoll_create1(EPOLL_CLOEXEC);
+    if (epoll_fd_ == -1) {
       shutdown();
       return false;
     }
 
-    struct kevent change{};
-    EV_SET(&change, static_cast<uintptr_t>(listen_fd_), EVFILT_READ,
-           EV_ADD | EV_ENABLE, 0, 0, nullptr);
-    if (::kevent(kqueue_fd_, &change, 1, nullptr, 0, nullptr) != 0) {
+    epoll_event listener{};
+    listener.events = EPOLLIN;
+    listener.data.fd = listen_fd_;
+    if (::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, listen_fd_, &listener) != 0) {
       shutdown();
       return false;
     }
@@ -129,23 +128,20 @@ public:
     return true;
   }
 
+  // Dispatches level-triggered socket events and services queued reports.
   void run() noexcept {
-    if (listen_fd_ == -1 || kqueue_fd_ == -1) {
+    if (listen_fd_ == -1 || epoll_fd_ == -1) {
       return;
     }
 
-    std::array<struct kevent, KQUEUE_EVENT_BATCH> events{};
-    timespec timeout{
-        .tv_sec = 0,
-        .tv_nsec = 10'000'000,
-    };
+    std::array<epoll_event, EPOLL_EVENT_BATCH> events{};
 
     while (running_.load(std::memory_order_acquire)) {
       process_outbound_events();
       process_risk_rejects();
 
-      const int ready = ::kevent(kqueue_fd_, nullptr, 0, events.data(),
-                                 static_cast<int>(events.size()), &timeout);
+      const int ready = ::epoll_wait(epoll_fd_, events.data(),
+                                     static_cast<int>(events.size()), 10);
       if (ready == -1) {
         if (errno == EINTR) {
           continue;
@@ -154,22 +150,23 @@ public:
       }
 
       for (int index = 0; index < ready; ++index) {
-        const struct kevent &event = events[static_cast<std::size_t>(index)];
-        const int fd = static_cast<int>(event.ident);
+        const auto &event = events[static_cast<std::size_t>(index)];
+        const int fd = event.data.fd;
 
         if (fd == listen_fd_) {
           accept_connections();
           continue;
         }
 
-        if ((event.flags & EV_EOF) != 0U) {
-          close_session(fd);
+        if (event.events & (EPOLLIN | EPOLLRDHUP | EPOLLHUP | EPOLLERR)) {
+          handle_readable(fd);
+        }
+        if (find_session(fd) == nullptr) {
           continue;
         }
-
-        if (event.filter == EVFILT_READ) {
-          handle_readable(fd);
-        } else if (event.filter == EVFILT_WRITE) {
+        if (event.events & (EPOLLHUP | EPOLLERR)) {
+          close_session(fd);
+        } else if (event.events & EPOLLOUT) {
           handle_writable(fd);
         }
       }
@@ -421,54 +418,40 @@ private:
     return ntohs(address.sin_port);
   }
 
-  [[nodiscard]] static bool set_non_blocking(int fd) noexcept {
-    const int flags = ::fcntl(fd, F_GETFL, 0);
-    if (flags == -1) {
+  // Watches a client for input and peer shutdown.
+  [[nodiscard]] bool register_session(int fd) noexcept {
+    epoll_event event{};
+    event.events = EPOLLIN | EPOLLRDHUP;
+    event.data.fd = fd;
+    return ::epoll_ctl(epoll_fd_, EPOLL_CTL_ADD, fd, &event) == 0;
+  }
+
+  // Updates write notifications and closes the client if registration fails.
+  bool set_write_interest(int fd, bool enabled) noexcept {
+    epoll_event event{};
+    event.events = EPOLLIN | EPOLLRDHUP;
+    if (enabled) {
+      event.events |= EPOLLOUT;
+    }
+    event.data.fd = fd;
+    if (::epoll_ctl(epoll_fd_, EPOLL_CTL_MOD, fd, &event) != 0) {
+      close_session(fd);
       return false;
     }
-    return ::fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0;
+    return true;
   }
 
-  [[nodiscard]] static bool set_no_sigpipe(int fd) noexcept {
-    int enabled = 1;
-    return ::setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &enabled,
-                        sizeof(enabled)) == 0;
-  }
-
-  [[nodiscard]] bool register_session(int fd) noexcept {
-    std::array<struct kevent, 2> changes{};
-    EV_SET(&changes[0], static_cast<uintptr_t>(fd), EVFILT_READ,
-           EV_ADD | EV_ENABLE, 0, 0, nullptr);
-    EV_SET(&changes[1], static_cast<uintptr_t>(fd), EVFILT_WRITE,
-           EV_ADD | EV_DISABLE, 0, 0, nullptr);
-    return ::kevent(kqueue_fd_, changes.data(),
-                    static_cast<int>(changes.size()), nullptr, 0, nullptr) == 0;
-  }
-
-  void set_write_interest(int fd, bool enabled) noexcept {
-    struct kevent change{};
-    EV_SET(&change, static_cast<uintptr_t>(fd), EVFILT_WRITE,
-           enabled ? EV_ENABLE : EV_DISABLE, 0, 0, nullptr);
-    (void)::kevent(kqueue_fd_, &change, 1, nullptr, 0, nullptr);
-  }
-
+  // Accepts nonblocking clients until the listener queue is empty.
   void accept_connections() noexcept {
     for (;;) {
-      sockaddr_in address{};
-      socklen_t address_length = sizeof(address);
-      const int client_fd = ::accept(
-          listen_fd_, reinterpret_cast<sockaddr *>(&address), &address_length);
+      const int client_fd = ::accept4(listen_fd_, nullptr, nullptr,
+                                      SOCK_NONBLOCK | SOCK_CLOEXEC);
 
       if (client_fd == -1) {
-        if (errno == EAGAIN || errno == EWOULDBLOCK) {
-          return;
+        if (errno == EINTR) {
+          continue;
         }
         return;
-      }
-
-      if (!set_non_blocking(client_fd) || !set_no_sigpipe(client_fd)) {
-        ::close(client_fd);
-        continue;
       }
 
       if (!is_trackable_fd(client_fd) || find_session(client_fd) != nullptr) {
@@ -494,6 +477,7 @@ private:
     }
   }
 
+  // Drains available bytes before processing EOF or a socket error.
   void handle_readable(int fd) noexcept {
     Session *session = find_session(fd);
     if (session == nullptr) {
@@ -507,8 +491,8 @@ private:
       if (read_bytes > 0) {
         session->on_data_received(buffer.data(),
                                   static_cast<std::size_t>(read_bytes));
-        if (session->has_pending_write()) {
-          set_write_interest(fd, true);
+        if (session->has_pending_write() && !set_write_interest(fd, true)) {
+          return;
         }
         if (session->disconnect_requested()) {
           close_session(fd);
@@ -522,6 +506,9 @@ private:
         return;
       }
 
+      if (errno == EINTR) {
+        continue;
+      }
       if (errno == EAGAIN || errno == EWOULDBLOCK) {
         return;
       }
@@ -926,6 +913,7 @@ private:
     active_fd_positions_[fd_index] = INVALID_ACTIVE_FD_POSITION;
   }
 
+  // Checks live sessions and watches for blocked heartbeat writes.
   void check_heartbeats(core::Timestamp now) noexcept {
     for (std::size_t index = 0; index < active_fds_.size();) {
       const int fd = active_fds_[index];
@@ -936,8 +924,8 @@ private:
       }
 
       session->check_heartbeat(now);
-      if (session->has_pending_write()) {
-        set_write_interest(fd, true);
+      if (session->has_pending_write() && !set_write_interest(fd, true)) {
+        continue;
       }
       if (session->disconnect_requested()) {
         close_session(fd);
@@ -947,15 +935,10 @@ private:
     }
   }
 
+  // Removes a client's registrations and routes before closing its socket.
   void close_session(int fd) noexcept {
-    if (kqueue_fd_ != -1) {
-      std::array<struct kevent, 2> changes{};
-      EV_SET(&changes[0], static_cast<uintptr_t>(fd), EVFILT_READ, EV_DELETE, 0,
-             0, nullptr);
-      EV_SET(&changes[1], static_cast<uintptr_t>(fd), EVFILT_WRITE, EV_DELETE,
-             0, 0, nullptr);
-      (void)::kevent(kqueue_fd_, changes.data(),
-                     static_cast<int>(changes.size()), nullptr, 0, nullptr);
+    if (epoll_fd_ != -1) {
+      (void)::epoll_ctl(epoll_fd_, EPOLL_CTL_DEL, fd, nullptr);
     }
 
     order_routes_.erase_by_socket(fd);
@@ -966,6 +949,7 @@ private:
     ::close(fd);
   }
 
+  // Releases all sessions, the listener and the epoll descriptor.
   void shutdown() noexcept {
     running_.store(false, std::memory_order_release);
 
@@ -983,9 +967,9 @@ private:
       listen_fd_ = -1;
     }
 
-    if (kqueue_fd_ != -1) {
-      ::close(kqueue_fd_);
-      kqueue_fd_ = -1;
+    if (epoll_fd_ != -1) {
+      ::close(epoll_fd_);
+      epoll_fd_ = -1;
     }
 
     listening_port_ = 0;
@@ -1014,7 +998,7 @@ private:
   }
 
   int listen_fd_{-1};
-  int kqueue_fd_{-1};
+  int epoll_fd_{-1};
   std::uint16_t listening_port_{0};
   std::atomic<bool> running_{false};
 

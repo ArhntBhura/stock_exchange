@@ -1,10 +1,14 @@
 #pragma once
 
+#include <cstddef>
+#include <cstdint>
 #include <map>
 #include <memory>
 #include <span>
+#include <type_traits>
 
 #include "core/types.h"
+#include "matching/events.h"
 #include "matching/order_book.h"
 
 namespace exchange::matching {
@@ -75,14 +79,17 @@ public:
   }
 
 private:
+  // Creates each symbol's book with the engine's shared event counter.
   Book &book_for(const core::Symbol &symbol) {
     auto [book_it, inserted] = books_.try_emplace(symbol, nullptr);
     if (inserted) {
-      book_it->second = std::make_unique<Book>(symbol);
+      book_it->second = std::make_unique<Book>(symbol, event_sequence_.get());
     }
     return *book_it->second;
   }
 
+  std::unique_ptr<core::SequenceNumber> event_sequence_ =
+      std::make_unique<core::SequenceNumber>(0);
   std::map<core::Symbol, std::unique_ptr<Book>, core::SymbolLess> books_;
 };
 
