@@ -26,6 +26,7 @@ struct alignas(64) Order {
   Order *prev{nullptr};
   Order *next{nullptr};
   Level *parent_level{nullptr};
+  Order *hash_next{nullptr};
 
   [[nodiscard]] bool is_stop_order() const noexcept {
     return type == core::OrderType::STOP || type == core::OrderType::STOP_LIMIT;

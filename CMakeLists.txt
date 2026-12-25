@@ -97,7 +97,10 @@ if(BUILD_TESTING)
         target_sources(header_checks PRIVATE "${source}")
     endforeach()
 
-    foreach(test IN ITEMS matching_engine gateway)
+    add_executable(book_memory EXCLUDE_FROM_ALL tests/book_memory.cpp)
+    target_link_libraries(book_memory PRIVATE exchange_project)
+
+    foreach(test IN ITEMS matching_engine gateway order_book book_churn spsc_queue)
         add_executable(${test}_test tests/${test}_test.cpp)
         target_link_libraries(${test}_test PRIVATE exchange_project)
         add_test(NAME ${test} COMMAND ${test}_test)

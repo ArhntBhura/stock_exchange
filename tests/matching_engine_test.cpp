@@ -1,5 +1,6 @@
 #include "matching/matching_engine.h"
 
+#include <array>
 #include <memory>
 
 #include "check.h"
@@ -11,6 +12,7 @@ using namespace exchange::matching;
 int main() {
   auto engine = std::make_unique<MatchingEngine<16, 8, 32, 4>>();
   constexpr auto symbol = core::make_symbol("ABC");
+  engine->prepare_symbols(std::array{symbol, core::make_symbol("XYZ")});
   constexpr auto price = 12 * core::PRICE_SCALE;
   InboundOrder sell{.symbol = symbol,
                     .order_id = 1,
@@ -78,6 +80,14 @@ int main() {
   check(events.size() == 1 && events[0].type == EventType::ORDER_CANCELED);
   check(events[0].payload.order_canceled.sequence_number == 11);
   check(events[0].payload.order_canceled.canceled_qty == 2);
+
+  sell.symbol = core::make_symbol("UNKNOWN");
+  sell.action = RequestAction::ADD;
+  events = engine->process_order(sell);
+  check(events.size() == 1 && events[0].type == EventType::ORDER_REJECTED);
+  check(events[0].payload.order_rejected.reason_code == ReasonCode::UNKNOWN_SYMBOL);
+  check(events[0].payload.order_rejected.sequence_number == 12);
+  check(engine->find_book(sell.symbol) == nullptr);
 
   auto book = std::make_unique<OrderBook<8, 4, 8, 4>>(symbol);
   events = book->cancel_order(1);

@@ -38,21 +38,36 @@ static_assert(std::is_trivially_copyable_v<RequestAction>);
 static_assert(std::is_trivially_copyable_v<InboundOrder>);
 
 template <
-    std::size_t OrderCapacity = 1'000'000, std::size_t LevelCapacity = 10'000,
-    std::size_t EventCapacity = 262'144, std::size_t StopCapacity = 65'536>
+    std::size_t OrderCapacity = development.orders,
+    std::size_t LevelCapacity = development.levels,
+    std::size_t EventCapacity = development.events,
+    std::size_t StopCapacity = development.stops>
 class MatchingEngine {
   using Book =
       OrderBook<OrderCapacity, LevelCapacity, EventCapacity, StopCapacity>;
 
 public:
+  // Creates books during initialization and locks the trading universe.
   void prepare_symbols(std::span<const core::Symbol> symbols) {
+    if (prepared_) {
+      return;
+    }
     for (const core::Symbol &symbol : symbols) {
       (void)book_for(symbol);
     }
+    prepared_ = true;
   }
 
+  // Dispatches a command without creating books after initialization.
   std::span<const Event> process_order(const InboundOrder &order) {
-    Book &book = book_for(order.symbol);
+    const auto it = books_.find(order.symbol);
+    if (prepared_ && it == books_.end()) {
+      rejection_ = Event::make(OrderRejected{++*event_sequence_, order.timestamp,
+                                             order.order_id,
+                                             ReasonCode::UNKNOWN_SYMBOL});
+      return {&rejection_, 1};
+    }
+    Book &book = it == books_.end() ? book_for(order.symbol) : *it->second;
     switch (order.action) {
     case RequestAction::ADD:
       return book.add_order(order.order_id, order.side, order.price, order.qty,
@@ -91,6 +106,8 @@ private:
   std::unique_ptr<core::SequenceNumber> event_sequence_ =
       std::make_unique<core::SequenceNumber>(0);
   std::map<core::Symbol, std::unique_ptr<Book>, core::SymbolLess> books_;
+  bool prepared_{false};
+  Event rejection_{};
 };
 
 } // namespace exchange::matching

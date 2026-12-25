@@ -3,16 +3,13 @@
 #include <algorithm>
 #include <cstddef>
 #include <cstdint>
-#include <cstdlib>
 #include <functional>
 #include <limits>
-#include <map>
 #include <memory>
-#include <memory_resource>
 #include <optional>
 #include <span>
 #include <type_traits>
-#include <unordered_map>
+#include <vector>
 
 #include "core/memory_pool.h"
 #include "core/types.h"
@@ -22,53 +19,33 @@
 
 namespace exchange::matching {
 
-struct OrderRecord {
-  Order *order{nullptr};
-  core::OrderStatus last_status{core::OrderStatus::NEW};
+struct BookCapacities {
+  std::size_t orders;
+  std::size_t levels;
+  std::size_t events;
+  std::size_t stops;
 };
 
-static_assert(std::is_trivially_copyable_v<OrderRecord>);
+inline constexpr BookCapacities development{100'000, 4'096, 32'768, 4'096};
+inline constexpr BookCapacities benchmark{1'000'000, 16'384, 262'144, 65'536};
 
 struct PriceLevelView {
   core::Price price{0};
-  core::Quantity qty{0};
+  std::uint64_t qty{0};
 };
 
 static_assert(std::is_trivially_copyable_v<PriceLevelView>);
 
-class OwnedMonotonicBuffer {
-public:
-  explicit OwnedMonotonicBuffer(std::size_t bytes)
-      : storage_(std::make_unique<std::byte[]>(bytes)),
-        resource_(storage_.get(), bytes, std::pmr::null_memory_resource()) {}
-
-  OwnedMonotonicBuffer(const OwnedMonotonicBuffer &) = delete;
-  OwnedMonotonicBuffer &operator=(const OwnedMonotonicBuffer &) = delete;
-  OwnedMonotonicBuffer(OwnedMonotonicBuffer &&) = delete;
-  OwnedMonotonicBuffer &operator=(OwnedMonotonicBuffer &&) = delete;
-
-  [[nodiscard]] std::pmr::memory_resource *resource() noexcept {
-    return &resource_;
-  }
-
-private:
-  std::unique_ptr<std::byte[]> storage_;
-  std::pmr::monotonic_buffer_resource resource_;
-};
-
 template <
-    std::size_t OrderCapacity = 1'000'000, std::size_t LevelCapacity = 10'000,
-    std::size_t EventCapacity = 262'144, std::size_t StopCapacity = 65'536>
+    std::size_t OrderCapacity = development.orders,
+    std::size_t LevelCapacity = development.levels,
+    std::size_t EventCapacity = development.events,
+    std::size_t StopCapacity = development.stops>
 class OrderBook {
-  using BidMap = std::pmr::map<core::Price, Level *, std::greater<core::Price>>;
-  using AskMap = std::pmr::map<core::Price, Level *, std::less<core::Price>>;
-  using StopMap = std::pmr::multimap<core::Price, Order *>;
-  using OrderMap = std::pmr::unordered_map<core::OrderId, OrderRecord>;
-
-  static constexpr std::size_t ORDER_INDEX_BYTES =
-      (OrderCapacity * 128U) + (OrderCapacity * 16U);
-  static constexpr std::size_t LEVEL_INDEX_BYTES = LevelCapacity * 128U;
-  static constexpr std::size_t STOP_INDEX_BYTES = StopCapacity * 128U;
+  static_assert(EventCapacity > 0);
+  static_assert(OrderCapacity <= std::numeric_limits<Quantity>::max());
+  using Levels = std::vector<Level *>;
+  using Stops = std::vector<Order *>;
 
 public:
   // Uses the engine's event counter or a private counter for a standalone book.
@@ -76,18 +53,13 @@ public:
                      core::SequenceNumber *event_sequence = nullptr)
       : symbol_(symbol),
         event_sequence_(event_sequence ? *event_sequence : local_sequence_),
-        order_index_buffer_(ORDER_INDEX_BYTES),
-        bid_index_buffer_(LEVEL_INDEX_BYTES),
-        ask_index_buffer_(LEVEL_INDEX_BYTES),
-        stop_buy_index_buffer_(STOP_INDEX_BYTES),
-        stop_sell_index_buffer_(STOP_INDEX_BYTES),
-        bids_(std::greater<core::Price>{}, bid_index_buffer_.resource()),
-        asks_(std::less<core::Price>{}, ask_index_buffer_.resource()),
-        stop_buys_(stop_buy_index_buffer_.resource()),
-        stop_sells_(stop_sell_index_buffer_.resource()),
-        orders_(order_index_buffer_.resource()),
+        orders_(std::make_unique<Order *[]>(OrderCapacity)),
         event_storage_(std::make_unique<Event[]>(EventCapacity)) {
-    orders_.reserve(OrderCapacity);
+    bids_.reserve(LevelCapacity);
+    asks_.reserve(LevelCapacity);
+    stop_buys_.reserve(StopCapacity);
+    stop_sells_.reserve(StopCapacity);
+    triggered_.reserve(StopCapacity);
   }
 
   OrderBook(const OrderBook &) = delete;
@@ -95,6 +67,31 @@ public:
   OrderBook(OrderBook &&) = delete;
   OrderBook &operator=(OrderBook &&) = delete;
 
+  // Returns the book and its reserved heap storage in bytes.
+  [[nodiscard]] std::size_t storage_bytes() const noexcept {
+    return sizeof(*this) + order_pool_.storage_bytes + level_pool_.storage_bytes +
+           OrderCapacity * sizeof(Order *) + EventCapacity * sizeof(Event) +
+           (bids_.capacity() + asks_.capacity()) * sizeof(Level *) +
+           (stop_buys_.capacity() + stop_sells_.capacity() +
+            triggered_.capacity()) * sizeof(Order *);
+  }
+
+  // Reports slots occupied by resting and parked orders.
+  [[nodiscard]] std::size_t order_count() const noexcept {
+    return order_pool_.size();
+  }
+
+  // Reports live price levels on both sides.
+  [[nodiscard]] std::size_t level_count() const noexcept {
+    return level_pool_.size();
+  }
+
+  // Borrows a side's price index in worst-to-best order on the writer thread.
+  [[nodiscard]] std::span<const Level *const> levels(Side side) const noexcept {
+    return side == Side::BUY ? bids_ : asks_;
+  }
+
+  // Validates the whole command before taking a slot or advancing the ID.
   std::span<const Event>
   add_order(core::OrderId order_id, core::Side side, core::Price price,
             core::Quantity qty, core::OrderType order_type,
@@ -109,14 +106,19 @@ public:
       return events();
     }
 
+    const core::Quantity peak_qty =
+        order_type == core::OrderType::ICEBERG ? display_qty : 0U;
+    if (const auto reason = preflight(side, price, qty, order_type)) {
+      emit_rejected(timestamp, order_id, *reason);
+      return events();
+    }
+
     Order *order = order_pool_.allocate();
     if (order == nullptr) [[unlikely]] {
       emit_rejected(timestamp, order_id, ReasonCode::ORDER_POOL_EXHAUSTED);
       return events();
     }
 
-    const core::Quantity peak_qty =
-        order_type == core::OrderType::ICEBERG ? display_qty : 0U;
     order = std::construct_at(order, Order{
                                          .id = order_id,
                                          .side = side,
@@ -134,14 +136,15 @@ public:
                                      });
 
     prepare_visible_slice(*order);
-    orders_.insert_or_assign(
-        order_id,
-        OrderRecord{.order = order, .last_status = core::OrderStatus::NEW});
-
-    execute_inbound_order(*order, timestamp, true);
+    last_order_id_ = order_id;
+    auto &bucket = orders_[order_id % OrderCapacity];
+    order->hash_next = bucket;
+    bucket = order;
+    execute_command(*order, timestamp);
     return events();
   }
 
+  // Cancels a live order and returns its storage to the pools.
   std::span<const Event> cancel_order(core::OrderId order_id,
                                       core::Timestamp timestamp = 0) {
     reset_events();
@@ -155,10 +158,11 @@ public:
     const core::Quantity canceled_qty = order->qty;
     order->status = core::OrderStatus::CANCELED;
     emit_canceled(timestamp, order_id, canceled_qty);
-    retire_order(*order, core::OrderStatus::CANCELED);
+    retire_order(*order);
     return events();
   }
 
+  // Retains priority on reductions and validates replacements before unlinking.
   std::span<const Event> modify_order(core::OrderId order_id,
                                       core::Quantity new_qty,
                                       core::Price new_price,
@@ -181,7 +185,7 @@ public:
       return events();
     }
 
-    if (new_price < 0) {
+    if (new_price <= 0) {
       emit_rejected(timestamp, order_id, ReasonCode::NEGATIVE_PRICE);
       return events();
     }
@@ -195,43 +199,20 @@ public:
       return events();
     }
 
-    const core::Side side = order->side;
-    const core::OrderType type = order->type;
-    const core::ParticipantId participant_id = order->participant_id;
-    const core::Price trigger_price = order->trigger_price;
-    const core::Quantity peak_qty = order->peak_qty;
-
-    emit_canceled(timestamp, order_id, order->qty);
-    retire_order(*order, core::OrderStatus::CANCELED);
-
-    Order *replacement = order_pool_.allocate();
-    if (replacement == nullptr) [[unlikely]] {
-      emit_rejected(timestamp, order_id, ReasonCode::ORDER_POOL_EXHAUSTED);
+    if (const auto reason = preflight(order->side, new_price, new_qty,
+                                      order->type, order)) {
+      emit_rejected(timestamp, order_id, *reason);
       return events();
     }
 
-    replacement =
-        std::construct_at(replacement, Order{
-                                           .id = order_id,
-                                           .side = side,
-                                           .price = new_price,
-                                           .qty = new_qty,
-                                           .original_qty = new_qty,
-                                           .display_qty = new_qty,
-                                           .hidden_qty = 0,
-                                           .timestamp = timestamp,
-                                           .type = type,
-                                           .status = core::OrderStatus::NEW,
-                                           .participant_id = participant_id,
-                                           .trigger_price = trigger_price,
-                                           .peak_qty = peak_qty,
-                                       });
-
-    prepare_visible_slice(*replacement);
-    orders_[order_id] = OrderRecord{.order = replacement,
-                                    .last_status = core::OrderStatus::NEW};
-
-    execute_inbound_order(*replacement, timestamp, true);
+    emit_canceled(timestamp, order_id, order->qty);
+    unlink_order(*order);
+    order->price = new_price;
+    order->qty = new_qty;
+    order->original_qty = new_qty;
+    order->timestamp = timestamp;
+    prepare_visible_slice(*order);
+    execute_command(*order, timestamp);
     return events();
   }
 
@@ -245,9 +226,11 @@ private:
     return std::span<const Event>(event_storage_.get(), event_count_);
   }
 
+  // Reads the best opposing price from the end of the sorted index.
   [[nodiscard]] const Level *
   opposite_best_level(core::Side side) const noexcept {
-    return side == core::Side::BUY ? best_ask_ : best_bid_;
+    const auto &opposite = side == Side::BUY ? asks_ : bids_;
+    return opposite.empty() ? nullptr : opposite.back();
   }
 
   [[nodiscard]] static bool allows_resting(core::OrderType type) noexcept {
@@ -267,49 +250,23 @@ private:
     return best_opposite->price >= price;
   }
 
-  [[nodiscard]] core::Quantity
-  available_liquidity(core::Side side, core::Price limit_price) const noexcept {
-    std::uint64_t available = 0;
-
-    if (side == core::Side::BUY) {
-      for (const auto &[price, level] : asks_) {
-        if (level == nullptr)
-          continue;
-        if (price > limit_price)
-          break;
-        available += level->total_qty;
-      }
-    } else {
-      for (const auto &[price, level] : bids_) {
-        if (level == nullptr)
-          continue;
-        if (price < limit_price)
-          break;
-        available += level->total_qty;
-      }
-    }
-
-    return static_cast<core::Quantity>(std::min<std::uint64_t>(
-        available, std::numeric_limits<core::Quantity>::max()));
-  }
-
+  // Searches only live orders in the ID's collision chain.
   [[nodiscard]] Order *find_active_order(core::OrderId order_id) noexcept {
-    const auto it = orders_.find(order_id);
-    if (it == orders_.end()) {
-      return nullptr;
+    Order *order = orders_[order_id % OrderCapacity];
+    while (order && order->id != order_id) {
+      order = order->hash_next;
     }
-    return it->second.order;
+    return order;
   }
 
+  // Distinguishes closed ID space from IDs beyond the accepted high-water mark.
   [[nodiscard]] ReasonCode
   lookup_reject_reason(core::OrderId order_id) const noexcept {
-    const auto it = orders_.find(order_id);
-    if (it == orders_.end()) {
-      return ReasonCode::ORDER_NOT_FOUND;
-    }
-    return ReasonCode::ORDER_NOT_ACTIVE;
+    return order_id <= last_order_id_ ? ReasonCode::ORDER_NOT_ACTIVE
+                                     : ReasonCode::ORDER_NOT_FOUND;
   }
 
+  // Checks order fields and the strictly increasing per-book exchange ID.
   [[nodiscard]] std::optional<ReasonCode>
   validate_new_order(core::OrderId order_id, core::Side side, core::Price price,
                      core::Quantity qty, core::OrderType order_type,
@@ -319,20 +276,15 @@ private:
       return ReasonCode::ZERO_QUANTITY;
     }
 
-    if (orders_.contains(order_id)) {
+    if (order_id <= last_order_id_) {
       return ReasonCode::DUPLICATE_ORDER_ID;
     }
-
-    const bool requires_limit_price =
-        order_type == core::OrderType::LIMIT ||
-        order_type == core::OrderType::IOC ||
-        order_type == core::OrderType::FOK ||
-        order_type == core::OrderType::GTC ||
-        order_type == core::OrderType::STOP_LIMIT ||
-        order_type == core::OrderType::ICEBERG ||
-        order_type == core::OrderType::POST_ONLY;
-
-    if (requires_limit_price && price <= 0) {
+    if ((side != Side::BUY && side != Side::SELL) ||
+        order_type > OrderType::POST_ONLY) {
+      return ReasonCode::INVALID_ORDER;
+    }
+    if (price < 0 || (price == 0 && order_type != OrderType::MARKET &&
+                      order_type != OrderType::STOP)) {
       return ReasonCode::NEGATIVE_PRICE;
     }
 
@@ -352,15 +304,109 @@ private:
       return ReasonCode::BOOK_EMPTY;
     }
 
-    if (order_type == core::OrderType::POST_ONLY && would_cross(side, price)) {
+    return std::nullopt;
+  }
+
+  // Locates a price or its insertion point in a worst-to-best index.
+  static Levels::iterator price_position(Levels &levels, Side side, Price price) {
+    if (side == Side::BUY) {
+      return std::ranges::lower_bound(levels, price, std::less{}, &Level::price);
+    }
+    return std::ranges::lower_bound(levels, price, std::greater{}, &Level::price);
+  }
+
+  // Counts the initial FIFO prefix and all possible refreshed peaks at a price.
+  static std::uint64_t level_event_bound(const Level &level,
+                                         Quantity &remaining) noexcept {
+    const Quantity incoming = remaining;
+    Quantity visible_needed = incoming;
+    std::uint64_t slices = 0;
+    std::uint64_t refreshes = 0;
+    for (auto *order = level.head; order && visible_needed; order = order->next) {
+      visible_needed -= std::min(visible_needed, order->display_qty);
+      remaining -= std::min(remaining, order->qty);
+      ++slices;
+      if (order->hidden_qty) {
+        refreshes += 1 + (order->hidden_qty - 1) / order->peak_qty;
+      }
+    }
+    const auto fills = std::min<std::uint64_t>(incoming, slices + refreshes);
+    return 2 * fills + std::min(fills, refreshes);
+  }
+
+  // Reserves a trade, passive fill and refresh per unit plus two final reports.
+  bool reserve_cascade(std::uint64_t &needed, std::size_t &levels_needed) const {
+    for (const auto *stops : {&stop_buys_, &stop_sells_}) {
+      for (const Order *stop : *stops) {
+        const auto bound = 3ULL * stop->qty + 2;
+        if (bound > EventCapacity - needed) {
+          return false;
+        }
+        needed += bound;
+        if (stop->type == OrderType::STOP_LIMIT) {
+          ++levels_needed;
+        }
+      }
+    }
+    return true;
+  }
+
+  // Bounds fills and refreshes before any price, quantity or FIFO link changes.
+  std::optional<ReasonCode> preflight(Side side, Price price, Quantity qty,
+                                      OrderType type, const Order *old = nullptr) {
+    if (type == OrderType::STOP || type == OrderType::STOP_LIMIT) {
+      if (stop_buys_.size() + stop_sells_.size() >= StopCapacity) {
+        return ReasonCode::STOP_CAPACITY_EXCEEDED;
+      }
+      return std::nullopt;
+    }
+    if (type == OrderType::POST_ONLY && would_cross(side, price)) {
       return ReasonCode::POST_ONLY_WOULD_CROSS;
     }
 
-    if (order_type == core::OrderType::FOK &&
-        available_liquidity(side, price) < qty) {
+    const auto &opposite = side == Side::BUY ? asks_ : bids_;
+    std::size_t levels_needed = level_count();
+    if (old && old->parent_level->order_count == 1) {
+      --levels_needed;
+    }
+    std::uint64_t needed = old ? 2 : 1;
+    Quantity remaining = qty;
+    bool cascade = false;
+    for (auto it = opposite.rbegin(); it != opposite.rend() && remaining; ++it) {
+      const Level &level = **it;
+      if (!is_marketable(side, type, price, level.price)) {
+        break;
+      }
+      cascade |= can_trigger(level.price);
+      needed += level_event_bound(level, remaining);
+      if (remaining) {
+        --levels_needed;
+      }
+    }
+    if (type == OrderType::FOK && remaining) {
       return ReasonCode::FOK_INSUFFICIENT_LIQUIDITY;
     }
-
+    if (remaining < qty) {
+      ++needed;
+    }
+    if (remaining) {
+      ++needed;
+      if (allows_resting(type)) {
+        auto &own = side == Side::BUY ? bids_ : asks_;
+        auto pos = price_position(own, side, price);
+        if (pos == own.end() || (*pos)->price != price ||
+            (old && old->parent_level == *pos && (*pos)->order_count == 1)) {
+          ++levels_needed;
+        }
+      }
+    }
+    if (needed > EventCapacity ||
+        (cascade && !reserve_cascade(needed, levels_needed))) {
+      return ReasonCode::EVENT_CAPACITY_EXCEEDED;
+    }
+    if (levels_needed > LevelCapacity) {
+      return ReasonCode::LEVEL_POOL_EXHAUSTED;
+    }
     return std::nullopt;
   }
 
@@ -410,137 +456,53 @@ private:
     }
   }
 
-  void refresh_best_level(core::Side side) noexcept {
-    if (side == core::Side::BUY) {
-      best_bid_ = first_active_level(bids_);
-    } else {
-      best_ask_ = first_active_level(asks_);
-    }
-  }
-
-  template <typename LevelMap>
-  [[nodiscard]] static Level *
-  first_active_level(const LevelMap &levels) noexcept {
-    for (const auto &[price, level] : levels) {
-      (void)price;
-      if (level != nullptr) {
-        return level;
-      }
-    }
-    return nullptr;
-  }
-
+  // Appends the order to its price FIFO using a reserved level if necessary.
   void insert_order(Order *order) {
-    Level *level = find_or_create_level(order->side, order->price);
-    if (level == nullptr) [[unlikely]] {
-      std::abort();
+    auto &own = order->side == Side::BUY ? bids_ : asks_;
+    auto pos = price_position(own, order->side, order->price);
+    if (pos == own.end() || (*pos)->price != order->price) {
+      Level *level = std::construct_at(level_pool_.allocate());
+      level->price = order->price;
+      pos = own.insert(pos, level);
     }
+    (*pos)->add_order(order);
+  }
 
-    level->add_order(order);
-    if (order->side == core::Side::BUY) {
-      if (best_bid_ == nullptr || level->price > best_bid_->price) {
-        best_bid_ = level;
-      }
-    } else if (best_ask_ == nullptr || level->price < best_ask_->price) {
-      best_ask_ = level;
+  // Removes a resting order and recycles its level if the FIFO becomes empty.
+  void unlink_order(Order &order) noexcept {
+    Level *level = order.parent_level;
+    level->remove_order(&order);
+    if (level->is_empty()) {
+      auto &own = order.side == Side::BUY ? bids_ : asks_;
+      own.erase(price_position(own, order.side, level->price));
+      level_pool_.deallocate(level);
     }
   }
 
-  [[nodiscard]] Level *find_or_create_level(core::Side side,
-                                            core::Price price) {
-    if (side == core::Side::BUY) {
-      return find_or_create_level_impl(bids_, price);
-    }
-    return find_or_create_level_impl(asks_, price);
-  }
-
-  template <typename LevelMap>
-  [[nodiscard]] Level *find_or_create_level_impl(LevelMap &levels,
-                                                 core::Price price) {
-    const auto level_it = levels.find(price);
-    if (level_it != levels.end()) {
-      if (level_it->second != nullptr) {
-        return level_it->second;
-      }
-
-      Level *recycled_level = allocate_level(price);
-      level_it->second = recycled_level;
-      return recycled_level;
-    }
-
-    Level *level = allocate_level(price);
-    if (level == nullptr) {
-      return nullptr;
-    }
-
-    levels.emplace(price, level);
-    return level;
-  }
-
-  [[nodiscard]] Level *allocate_level(core::Price price) noexcept {
-    Level *level = level_pool_.allocate();
-    if (level == nullptr) {
-      return nullptr;
-    }
-
-    return std::construct_at(level, Level{
-                                        .price = price,
-                                        .total_qty = 0,
-                                        .order_count = 0,
-                                        .head = nullptr,
-                                        .tail = nullptr,
-                                    });
-  }
-
-  // Removes a terminal order and refreshes the best price before recycling it.
-  void retire_order(Order &order, core::OrderStatus terminal_status,
-                    bool refresh_best = true) {
-    bool removed_best_level = false;
-
-    if (order.parent_level != nullptr) {
-      Level *level = order.parent_level;
-      level->remove_order(&order);
-      if (level->is_empty()) {
-        removed_best_level = order.side == core::Side::BUY ? best_bid_ == level
-                                                           : best_ask_ == level;
-        deactivate_level(order.side, level->price, level);
-      }
+  // Removes all live references before returning the order slot.
+  void retire_order(Order &order) noexcept {
+    if (order.parent_level) {
+      unlink_order(order);
     } else if (order.is_stop_order()) {
-      erase_stop_reference(order);
+      auto &stops = order.side == Side::BUY ? stop_buys_ : stop_sells_;
+      std::erase(stops, &order);
     }
-
-    orders_[order.id] =
-        OrderRecord{.order = nullptr, .last_status = terminal_status};
-
-    if (refresh_best && removed_best_level) {
-      refresh_best_level(order.side);
+    Order **link = &orders_[order.id % OrderCapacity];
+    while (*link != &order) {
+      link = &(*link)->hash_next;
     }
+    *link = order.hash_next;
     order_pool_.deallocate(&order);
   }
 
-  void deactivate_level(core::Side side, core::Price price,
-                        Level *level) noexcept {
-    if (side == core::Side::BUY) {
-      auto level_it = bids_.find(price);
-      if (level_it != bids_.end()) {
-        level_it->second = nullptr;
-      }
-    } else {
-      auto level_it = asks_.find(price);
-      if (level_it != asks_.end()) {
-        level_it->second = nullptr;
-      }
-    }
-    level_pool_.deallocate(level);
-  }
-
+  // Executes at the resting price and records stops touched by this print.
   void execute_trade_slice(Order &aggressor, Order &passive,
                            core::Quantity trade_qty,
                            core::Timestamp event_timestamp,
                            core::Price &last_fill_price) {
     const core::Price trade_price = passive.price;
     last_fill_price = trade_price;
-    last_trade_price_ = trade_price;
+    collect_stops(trade_price);
 
     aggressor.qty -= trade_qty;
     passive.qty -= trade_qty;
@@ -551,57 +513,52 @@ private:
     emit_passive_fill_state(event_timestamp, passive, trade_qty, trade_price);
 
     if (passive.qty == 0) {
-      retire_order(passive, core::OrderStatus::FILLED, false);
+      retire_order(passive);
     } else if (passive.display_qty == 0 && passive.hidden_qty > 0) {
       replenish_iceberg(passive, event_timestamp);
     } else {
       passive.status = core::OrderStatus::PARTIALLY_FILLED;
-      orders_[passive.id].last_status = passive.status;
     }
   }
 
-  [[nodiscard]] static bool is_marketable(const Order &aggressor,
+  // Applies the same crossing rule during preflight and execution.
+  [[nodiscard]] static bool is_marketable(Side side, OrderType type, Price price,
                                           core::Price resting_price) noexcept {
-    if (aggressor.type == core::OrderType::MARKET) {
+    if (type == core::OrderType::MARKET) {
       return true;
     }
 
-    if (aggressor.side == core::Side::BUY) {
-      return aggressor.price >= resting_price;
+    if (side == core::Side::BUY) {
+      return price >= resting_price;
     }
-    return aggressor.price <= resting_price;
+    return price <= resting_price;
   }
 
-  void trigger_stop_orders(core::Timestamp event_timestamp) {
-    bool triggered_any = false;
+  // Detects whether a print can start a stop cascade.
+  bool can_trigger(Price price) const noexcept {
+    return (!stop_buys_.empty() && stop_buys_.back()->trigger_price <= price) ||
+           (!stop_sells_.empty() && stop_sells_.back()->trigger_price >= price);
+  }
 
-    do {
-      triggered_any = false;
+  // Queues eligible buys then sells in trigger-price and arrival order.
+  void collect_stops(Price price) {
+    while (!stop_buys_.empty() && stop_buys_.back()->trigger_price <= price) {
+      triggered_.push_back(stop_buys_.back());
+      stop_buys_.pop_back();
+    }
+    while (!stop_sells_.empty() && stop_sells_.back()->trigger_price >= price) {
+      triggered_.push_back(stop_sells_.back());
+      stop_sells_.pop_back();
+    }
+  }
 
-      while (!stop_buys_.empty()) {
-        auto stop_it = stop_buys_.begin();
-        if (stop_it->first > last_trade_price_) {
-          break;
-        }
-
-        Order *order = stop_it->second;
-        stop_buys_.erase(stop_it);
-        activate_stop_order(*order, event_timestamp);
-        triggered_any = true;
-      }
-
-      while (true) {
-        auto stop_it = stop_sells_.lower_bound(last_trade_price_);
-        if (stop_it == stop_sells_.end()) {
-          break;
-        }
-
-        Order *order = stop_it->second;
-        stop_sells_.erase(stop_it);
-        activate_stop_order(*order, event_timestamp);
-        triggered_any = true;
-      }
-    } while (triggered_any);
+  // Completes each aggressor before draining its triggered orders iteratively.
+  void execute_command(Order &order, Timestamp timestamp) {
+    execute_inbound_order(order, timestamp, true);
+    for (std::size_t i = 0; i < triggered_.size(); ++i) {
+      activate_stop_order(*triggered_[i], timestamp);
+    }
+    triggered_.clear();
   }
 
   void activate_stop_order(Order &order, core::Timestamp event_timestamp) {
@@ -616,49 +573,21 @@ private:
     execute_inbound_order(order, event_timestamp, false);
   }
 
-  // Visits each marketable price level once in price priority order.
-  template <typename LevelMap>
-  void match_against_levels(Order &aggressor, LevelMap &levels,
-                            core::Side resting_side,
-                            core::Timestamp event_timestamp,
-                            core::Price &last_fill_price) {
-    for (auto level_it = levels.begin();
-         level_it != levels.end() && aggressor.qty > 0; ++level_it) {
-      Level *level = level_it->second;
-      if (level == nullptr) {
-        continue;
-      }
-
-      if (!is_marketable(aggressor, level->price)) {
-        break;
-      }
-
-      match_fifo_at_level(aggressor, *level, event_timestamp, last_fill_price);
-    }
-
-    refresh_best_level(resting_side);
-    if (last_fill_price != 0) {
-      trigger_stop_orders(event_timestamp);
-    }
-  }
-
+  // Takes the best marketable level until the order fills or reaches its limit.
   void match(Order &aggressor, core::Timestamp event_timestamp,
              core::Price &last_fill_price) {
-    const Level *best_opposite = opposite_best_level(aggressor.side);
-    if (best_opposite == nullptr ||
-        !is_marketable(aggressor, best_opposite->price)) {
-      return;
-    }
-
-    if (aggressor.side == core::Side::BUY) {
-      match_against_levels(aggressor, asks_, core::Side::SELL, event_timestamp,
-                           last_fill_price);
-    } else {
-      match_against_levels(aggressor, bids_, core::Side::BUY, event_timestamp,
-                           last_fill_price);
+    auto &opposite = aggressor.side == Side::BUY ? asks_ : bids_;
+    while (aggressor.qty && !opposite.empty()) {
+      Level *level = opposite.back();
+      if (!is_marketable(aggressor.side, aggressor.type, aggressor.price,
+                         level->price)) {
+        break;
+      }
+      match_fifo_at_level(aggressor, *level, event_timestamp, last_fill_price);
     }
   }
 
+  // Parks stops or matches an aggressor and resolves its residual quantity.
   void execute_inbound_order(Order &order, core::Timestamp event_timestamp,
                              bool emit_accept_event) {
     if (emit_accept_event) {
@@ -668,7 +597,6 @@ private:
 
     if (order.is_stop_order()) {
       park_stop_order(order);
-      orders_[order.id].last_status = core::OrderStatus::ACCEPTED;
       return;
     }
 
@@ -683,7 +611,7 @@ private:
     }
 
     if (order.qty == 0) {
-      retire_order(order, core::OrderStatus::FILLED);
+      retire_order(order);
       return;
     }
 
@@ -693,12 +621,11 @@ private:
       emit_rested(event_timestamp, order);
       order.status = total_filled > 0 ? core::OrderStatus::PARTIALLY_FILLED
                                       : core::OrderStatus::ACCEPTED;
-      orders_[order.id].last_status = order.status;
       return;
     }
 
     emit_canceled(event_timestamp, order.id, order.qty);
-    retire_order(order, core::OrderStatus::CANCELED);
+    retire_order(order);
   }
 
   void prepare_visible_slice(Order &order) noexcept {
@@ -712,25 +639,20 @@ private:
     order.hidden_qty = order.qty - order.display_qty;
   }
 
-  void erase_stop_reference(const Order &order) {
-    StopMap &stops = order.side == core::Side::BUY ? stop_buys_ : stop_sells_;
-    const auto [first, last] = stops.equal_range(order.trigger_price);
-    for (auto it = first; it != last; ++it) {
-      if (it->second == &order) {
-        stops.erase(it);
-        return;
-      }
-    }
-  }
-
+  // Places newer equal-price stops before older ones for FIFO removal at the back.
   void park_stop_order(Order &order) {
-    if (order.side == core::Side::BUY) {
-      stop_buys_.emplace(order.trigger_price, &order);
+    if (order.side == Side::BUY) {
+      auto pos = std::ranges::lower_bound(stop_buys_, order.trigger_price,
+                                          std::greater{}, &Order::trigger_price);
+      stop_buys_.insert(pos, &order);
     } else {
-      stop_sells_.emplace(order.trigger_price, &order);
+      auto pos = std::ranges::lower_bound(stop_sells_, order.trigger_price,
+                                          std::less{}, &Order::trigger_price);
+      stop_sells_.insert(pos, &order);
     }
   }
 
+  // Reduces hidden quantity first without moving the order in its FIFO.
   void reduce_order_quantity(Order &order, core::Quantity new_qty,
                              core::Timestamp event_timestamp) {
     const core::Quantity old_display_qty = order.display_qty;
@@ -757,17 +679,13 @@ private:
       }
     }
 
-    orders_[order.id].last_status = core::OrderStatus::ACCEPTED;
-
     if (order.parent_level != nullptr && order.display_qty != old_display_qty) {
       emit_reduced(event_timestamp, order.id, order.display_qty);
     }
   }
 
+  // Writes one event into the batch reserved by preflight.
   void push_event(const Event &event) noexcept {
-    if (event_count_ >= EventCapacity) [[unlikely]] {
-      std::abort();
-    }
     event_storage_[event_count_++] = event;
   }
 
@@ -902,20 +820,13 @@ private:
   core::SequenceNumber local_sequence_{0};
   core::SequenceNumber &event_sequence_;
 
-  OwnedMonotonicBuffer order_index_buffer_;
-  OwnedMonotonicBuffer bid_index_buffer_;
-  OwnedMonotonicBuffer ask_index_buffer_;
-  OwnedMonotonicBuffer stop_buy_index_buffer_;
-  OwnedMonotonicBuffer stop_sell_index_buffer_;
-
-  BidMap bids_;
-  AskMap asks_;
-  StopMap stop_buys_;
-  StopMap stop_sells_;
-  OrderMap orders_;
-
-  Level *best_bid_{nullptr};
-  Level *best_ask_{nullptr};
+  Levels bids_;
+  Levels asks_;
+  Stops stop_buys_;
+  Stops stop_sells_;
+  Stops triggered_;
+  std::unique_ptr<Order *[]> orders_;
+  OrderId last_order_id_{0};
 
   core::MemoryPool<Order, OrderCapacity> order_pool_{};
   core::MemoryPool<Level, LevelCapacity> level_pool_{};
@@ -924,7 +835,6 @@ private:
   std::size_t event_count_{0};
 
   core::MatchId next_match_id_{1};
-  core::Price last_trade_price_{0};
 };
 
 } // namespace exchange::matching

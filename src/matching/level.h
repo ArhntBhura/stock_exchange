@@ -8,7 +8,7 @@ namespace exchange::matching {
 
 struct alignas(64) Level {
   core::Price price{0};
-  core::Quantity total_qty{0};
+  std::uint64_t total_qty{0};
   std::uint32_t order_count{0};
   Order *head{nullptr};
   Order *tail{nullptr};
